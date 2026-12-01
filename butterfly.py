@@ -5,6 +5,9 @@ fly out of the hole, shimmering and leaving glitter behind them.
 Setup (once):   pip install pygame-ce numpy
 Run:            python butterfly.py
 
+The bottom of the window is a code editor: this program's own source types
+itself out line by line, with syntax colours and a blinking cursor.
+
 Mouse:
     move      butterflies scatter away from your cursor
     click     crack the mirror right there (more butterflies come out)
@@ -17,6 +20,7 @@ Keys:
 
 import math
 import random
+import re
 
 import numpy as np
 import pygame
@@ -33,6 +37,11 @@ CHARSET = "letters"       # "letters" or "binary"
 GLOW = 1.0                # glow strength, 0 = off
 GLITTER = 1.0             # glitter amount, 0 = off
 BUTTERFLY_SIZE = 1.0      # 1.2 = bigger, 0.8 = smaller
+CODE_PANEL = 0.4          # share of the window used by the code editor (0 = none)
+CODE_FONT = 14
+TYPING_SPEED = 420        # characters per second
+CODE_DIM = 0.05           # how much of the animation survives behind the code (0 = pitch black)
+FADE_START = 0.55         # where the dying-out begins, as a share of the animation height
 
 TAU = 2 * math.pi
 GOLD = 0.6180339887
@@ -131,24 +140,25 @@ SUB = np.array([(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)])  # 2x2 
 
 # --------------------------------------------------------------------- scene --
 class Scene:
-    def __init__(self, cols, rows, aspect):
+    def __init__(self, cols, rows, aspect, main_rows=None):
         self.cols, self.rows, self.aspect = cols, rows, aspect      # aspect = cw/ch
+        self.main = main_rows or rows                              # rows above the code panel
         self.F = cols * 0.55
         self.ZM = 7.0
         self.cracks, self.flies, self.glitter = [], [], []
         self.stars = [(random.randrange(cols), random.randrange(rows), random.uniform(0, TAU))
                       for _ in range(cols * rows // 900)]
         gx = cols * random.uniform(0.58, 0.78)
-        gy = rows * random.uniform(0.35, 0.55)
+        gy = self.main * random.uniform(0.35, 0.55)
         self.add_crack(gx, gy, t0=2.0, n_flies=N_FLIES, big=True)
 
     def project(self, X, Y, Z):
         return (self.cols / 2 + X * self.F / Z,
-                self.rows / 2 - Y * self.F * self.aspect / Z)
+                self.main / 2 - Y * self.F * self.aspect / Z)
 
     def unproject(self, cx, cy, Z):
         return [(cx - self.cols / 2) * Z / self.F,
-                -(cy - self.rows / 2) * Z / (self.F * self.aspect), Z]
+                -(cy - self.main / 2) * Z / (self.F * self.aspect), Z]
 
     def add_crack(self, gx, gy, t0, n_flies, big=False):
         cr = make_crack(gx, gy, self.cols, self.rows, self.aspect, big)
@@ -159,7 +169,7 @@ class Scene:
             i = base + j
             z = random.uniform(3.2, 8.0)
             hx = 0.9 * z * (self.cols / 2) / self.F
-            hy = 0.9 * z * (self.rows / 2) / (self.F * self.aspect)
+            hy = 0.9 * z * (self.main / 2) / (self.F * self.aspect)
             self.flies.append(dict(
                 gate=cr["gate"],
                 born=t0 + 0.9 + j * (0.6 if big else 0.35) + 0.15 * math.sin(i * 3.1),
@@ -483,19 +493,176 @@ class Renderer:
             screen.fill((int(f * 0.8), int(f * 0.9), f), special_flags=pygame.BLEND_ADD)
 
 
-def draw_hud(screen, ren, t, shown, letters, cracks, fps):
+# --------------------------------------------------------------- code panel --
+KEYWORDS = set("def class return if elif else for in while import from as and or not None True "
+               "False with lambda global try except finally pass break continue yield is del".split())
+BUILTINS = set("print range len min max int float str abs round zip list dict set tuple open "
+               "enumerate sorted hasattr isinstance super".split())
+CODE_COLOURS = dict(text=(196, 202, 214), kw=(255, 121, 198), fn=(125, 170, 255), num=(255, 184, 108),
+                    str=(158, 220, 128), com=(92, 101, 116), self=(190, 160, 255), const=(240, 210, 120),
+                    lineno=(70, 78, 92), lineno_cur=(225, 110, 150))
+TOKEN = re.compile(r'(#.*$)|("[^"]*"|\'[^\']*\')|(\b\d+\.?\d*\b)|([A-Za-z_]\w*)|(\s+)|(.)')
+
+
+def highlight(lines):
+    """Split each source line into (text, colour) pieces, like an editor would."""
+    out, in_doc = [], False
+    for line in lines:
+        segs = []
+        if in_doc or line.strip().startswith(('"""', "'''")):
+            q = line.count('"""') + line.count("'''")
+            segs.append((line, CODE_COLOURS["str"]))
+            if q % 2 == 1:
+                in_doc = not in_doc
+            out.append(segs)
+            continue
+        prev = ""
+        for m in TOKEN.finditer(line):
+            com, st, num, name, sp, other = m.groups()
+            if com:
+                segs.append((com, CODE_COLOURS["com"]))
+            elif st:
+                segs.append((st, CODE_COLOURS["str"]))
+            elif num:
+                segs.append((num, CODE_COLOURS["num"]))
+            elif name:
+                nxt = line[m.end():m.end() + 1]
+                if name in KEYWORDS:
+                    c = CODE_COLOURS["kw"]
+                elif prev in ("def", "class") or nxt == "(" or name in BUILTINS:
+                    c = CODE_COLOURS["fn"]
+                elif name == "self":
+                    c = CODE_COLOURS["self"]
+                elif name.isupper() and len(name) > 1:
+                    c = CODE_COLOURS["const"]
+                else:
+                    c = CODE_COLOURS["text"]
+                segs.append((name, c))
+                prev = name
+            else:
+                segs.append((sp or other, CODE_COLOURS["text"]))
+        out.append(segs)
+    return out
+
+
+class CodePanel:
+    """This program's own source code, typing itself out like someone coding live."""
+
+    def __init__(self):
+        path = pygame.font.match_font("consolas") or pygame.font.match_font("cascadiamono") or \
+            pygame.font.match_font("dejavusansmono")
+        self.font = pygame.font.Font(path, CODE_FONT)
+        self.cw, self.lh = self.font.size("M")[0], self.font.get_linesize() + 2
+        try:
+            with open(__file__, encoding="utf-8") as fh:
+                self.lines = [ln.replace("\t", "    ") for ln in fh.read().splitlines()]
+        except OSError:
+            self.lines = ["# butterfly.py"]
+        self.segs = highlight(self.lines)
+        self.cache = {}
+        # start at the real code, after the description at the top of the file
+        self.start = next((i for i, ln in enumerate(self.lines) if ln.startswith("import")), 0)
+        self.reset()
+
+    def reset(self):
+        self.line, self.col, self.wait = self.start, 0.0, 0.6
+        self.scroll = self.start - 8.0
+
+    def update(self, dt):
+        if self.wait > 0:
+            self.wait -= dt
+            return
+        if self.line >= len(self.lines):                 # finished: pause, then start again
+            self.reset()
+            self.wait = 2.5
+            return
+        text = self.lines[self.line]
+        if self.col == 0:                                 # indentation appears instantly
+            self.col = len(text) - len(text.lstrip())
+        self.col += TYPING_SPEED * dt * random.uniform(0.6, 1.4)
+        if self.col >= len(text):
+            self.line += 1
+            self.col = 0.0
+            self.wait = 0.0 if not text.strip() else random.uniform(0.0, 0.07)
+
+    def render_line(self, i, upto=None):
+        key = (i, upto)
+        if upto is None and key in self.cache:
+            return self.cache[key]
+        surf = pygame.Surface((max(1, self.cw * (len(self.lines[i]) + 1)), self.lh), pygame.SRCALPHA)
+        x, left = 0, upto if upto is not None else 10 ** 6
+        for text, colour in self.segs[i]:
+            if left <= 0:
+                break
+            piece = text[:left]
+            left -= len(piece)
+            if piece.strip():
+                surf.blit(self.font.render(piece, True, colour), (x * self.cw, 0))
+            x += len(piece)
+        if upto is None:
+            self.cache[key] = surf
+        return surf
+
+    def draw(self, screen, rect, t):
+        x0, y0, w, h = rect
+        visible = h // self.lh + 2
+        target = self.line - visible * 0.62
+        self.scroll += (target - self.scroll) * 0.18
+        first = int(self.scroll)
+        offset = (self.scroll - first) * self.lh
+        gutter = self.cw * 5
+        clip = screen.get_clip()
+        screen.set_clip(rect)
+        for k in range(visible + 1):
+            i = first + k
+            if i < self.start or i > self.line or i >= len(self.lines):
+                continue
+            y = y0 + k * self.lh - offset + 4
+            cur = i == self.line
+            if cur:
+                if not hasattr(self, "hl") or self.hl.get_width() != w:
+                    self.hl = pygame.Surface((w, self.lh), pygame.SRCALPHA)
+                    for xx in range(w):                     # highlight fades out to the right
+                        a = int(150 * max(0.0, 1 - xx / (w * 0.85)))
+                        pygame.draw.line(self.hl, (70, 20, 52, a), (xx, 0), (xx, self.lh))
+                screen.blit(self.hl, (x0, y - 1))
+            num = self.font.render(f"{i + 1:>4}", True, CODE_COLOURS["lineno_cur" if cur else "lineno"])
+            screen.blit(num, (x0 + 4, y))
+            upto = int(self.col) if cur else None
+            screen.blit(self.render_line(i, upto), (x0 + gutter + 12, y))
+            if cur and (t * 2) % 1 < 0.6:                 # blinking cursor
+                cx = x0 + gutter + 12 + int(self.col) * self.cw
+                pygame.draw.rect(screen, (240, 110, 170), (cx, y + 1, max(2, self.cw - 1), self.lh - 4))
+        screen.set_clip(clip)
+
+
+
+def crumble(ch, sc, t):
+    """Drop more and more characters the lower they are, so the butterflies
+    break apart into scattered letters before they disappear."""
+    rows = ch.shape[0]
+    y = np.arange(rows)[:, None]
+    start = sc.main * FADE_START
+    keep = 1 - np.clip((y - start) / (sc.main + 1 - start), 0, 1) ** 0.9
+    if getattr(sc, "noise", None) is None or sc.noise.shape != ch.shape:
+        sc.noise = np.random.random(ch.shape)
+    n = (sc.noise + t * 0.35) % 1.0                        # slowly shifting, so letters flicker away
+    return np.where(n < keep, ch, 0)
+
+
+def draw_hud(screen, ren, t, shown, letters, cracks, fps, anim_h=None):
     w, h = screen.get_size()
+    bar = anim_h if anim_h is not None else h - 22       # the bar between animation and code
     dim, pink = (110, 118, 128), (225, 110, 150)
     f = ren.hud
     lh = f.get_linesize()
     screen.blit(f.render(f"t {t:05.2f}s", True, pink), (w - 100, 8))
     for i, line in enumerate((f"{HANDLE} · 2026", f"butterflies {shown}",
                               f"letters {letters:,}", f"cracks {cracks}")):
-        screen.blit(f.render(line, True, dim), (10, h - 26 - (4 - i) * lh))
-    pygame.draw.line(screen, (30, 34, 40), (0, h - 22), (w, h - 22))
-    screen.blit(f.render("py butterfly.py", True, dim), (6, h - 19))
-    txt = f.render(f"running · {fps:.0f} fps", True, dim)
-    screen.blit(txt, (w - txt.get_width() - 8, h - 19))
+        screen.blit(f.render(line, True, dim), (10, bar - 8 - (4 - i) * lh))
+    screen.blit(f.render("py butterfly.py", True, (72, 76, 84)), (6, bar + 12))
+    txt = f.render(f"running · {fps:.0f} fps", True, (72, 76, 84))
+    screen.blit(txt, (w - txt.get_width() - 8, bar + 12))
 
 
 # --------------------------------------------------------------------- main --
@@ -506,10 +673,38 @@ def main():
     screen = pygame.display.set_mode(WINDOW, pygame.RESIZABLE)
     clock = pygame.time.Clock()
     ren = Renderer()
+    code = CodePanel() if CODE_PANEL > 0 else None
+
+    def layout():
+        w, h = screen.get_size()
+        return int(h * (1 - CODE_PANEL)) - 22 if code else h - 22
 
     def new_scene():
         w, h = screen.get_size()
-        return Scene(w // ren.cw, (h - 90) // ren.ch, ren.cw / ren.ch), pygame.time.get_ticks()
+        return Scene(w // ren.cw, h // ren.ch, ren.cw / ren.ch, layout() // ren.ch), pygame.time.get_ticks()
+
+    def make_shade():
+        """Full brightness up top, a soft fade, then dim behind the code."""
+        w, h = screen.get_size()
+        top = layout()
+        ys = np.arange(h)                                 # clear up top, slowly dying into the dark
+        y_start = top * FADE_START
+        ramp = np.clip((ys - y_start) / (top + 10 - y_start), 0, 1)
+        v = CODE_DIM + (1 - CODE_DIM) * (1 - ramp) ** 2.2
+        col = (np.repeat(v[None, :], w, 0) * 255).astype(np.uint8)
+        return pygame.surfarray.make_surface(np.dstack([col, col, col]))
+
+    def make_code_fade():
+        """The first lines of code come up out of the shadow."""
+        w = screen.get_width()
+        v = (np.clip(np.arange(70) / 70, 0, 1) ** 0.8 * 215 + 40).astype(np.uint8)
+        col = np.repeat(v[None, :], w, 0)
+        return pygame.surfarray.make_surface(np.dstack([col, col, col]))
+
+    anim = pygame.Surface(screen.get_size())
+    shade = make_shade() if code else None
+    code_fade = make_code_fade()
+    last = pygame.time.get_ticks()
 
     sc, start = new_scene()
     full = False
@@ -533,7 +728,7 @@ def main():
                 sc, start = new_scene()
             elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
                 cx, cy = e.pos[0] / ren.cw, e.pos[1] / ren.ch
-                if cy < sc.rows:
+                if e.pos[1] < layout() and cy < sc.main:
                     sc.add_crack(cx, cy, t0=t, n_flies=N_PER_CLICK)
 
         if t > CYCLE_SECONDS + 1.5:
@@ -549,8 +744,25 @@ def main():
         mouse_cell = (mxp / ren.cw, myp / ren.ch) if pygame.mouse.get_focused() else (-999, -999)
 
         ch, br, tn, shown, glows = build_grid(sc, t, CHARSET == "binary", mouse_cell)
-        ren.draw(screen, ch, br, tn, fade, flash, shake, glows)
-        draw_hud(screen, ren, t, shown, int((ch != 0).sum()), len(sc.cracks), clock.get_fps())
+        anim_h = layout()
+        if anim.get_size() != screen.get_size():
+            anim = pygame.Surface(screen.get_size())
+            shade = make_shade() if code else None
+            code_fade = make_code_fade()
+        if code:                                          # the butterflies crumble as they sink
+            ch = crumble(ch, sc, t)
+        ren.draw(anim, ch, br, tn, fade, flash, shake, glows)
+        if shade is not None:
+            anim.blit(shade, (0, 0), special_flags=pygame.BLEND_MULT)
+        screen.blit(anim, (0, 0))
+        now = pygame.time.get_ticks()
+        if code:
+            code.update(min(0.1, (now - last) / 1000))
+            w, h = screen.get_size()
+            code.draw(screen, (0, anim_h + 34, w, h - anim_h - 34), now / 1000)
+            screen.blit(code_fade, (0, anim_h + 34), special_flags=pygame.BLEND_MULT)
+        last = now
+        draw_hud(screen, ren, t, shown, int((ch != 0).sum()), len(sc.cracks), clock.get_fps(), anim_h)
         pygame.display.flip()
         clock.tick(FPS)
 
